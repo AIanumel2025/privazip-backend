@@ -14,9 +14,14 @@ user sees is model-generated -- there is no more pattern matching.
 """
 
 import os
+import random
+import threading
+import time
 from typing import Any, Dict, List, Tuple
 
 from anthropic import Anthropic
+from app.config import settings
+from app.observability import log_event, metrics
 
 MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-5-20250929")
 MAX_TOKENS = 1024
@@ -104,29 +109,30 @@ def execute_tool(name: str, tool_input: Dict[str, Any], state: Dict[str, Any]) -
         }
 
     if name == "toggle_fortress_mode":
-        enabled = bool(tool_input.get("enabled"))
+        enabled = tool_input.get("enabled")
+        if not isinstance(enabled, bool):
+            return {"error": "enabled must be a boolean"}
         state["fortress_mode"] = enabled
         state["score"] = max(0, min(100, state["score"] + (6 if enabled else -6)))
         return {"fortress_mode": state["fortress_mode"], "specter_score": state["score"]}
 
     if name == "toggle_kill_switch":
-        enabled = bool(tool_input.get("enabled"))
+        enabled = tool_input.get("enabled")
+        if not isinstance(enabled, bool):
+            return {"error": "enabled must be a boolean"}
         state["kill_switch"] = enabled
         return {"kill_switch": state["kill_switch"]}
 
     if name == "get_threat_weather":
         return {
-            "region": "current region",
+            "region": state.get("region", "unknown"),
             "persona": state["persona"],
-            "tracking_pressure": "elevated",
-            "censorship_risk": "low",
+            "tracking_pressure": state.get("tracking_pressure", "unknown"),
+            "censorship_risk": state.get("censorship_risk", "unknown"),
             "public_wifi_exposure": "high" if "WiFi" in state["network"] else "low",
         }
 
     if name == "get_ghost_log":
-        # Simulate a bit of daily growth so the numbers feel alive.
-        state["trackers_blocked_today"] += 1
-        state["fingerprint_attempts_scrambled_today"] += 3
         return {
             "trackers_blocked_today": state["trackers_blocked_today"],
             "fingerprint_attempts_scrambled_today": state["fingerprint_attempts_scrambled_today"],
@@ -148,7 +154,42 @@ def _client() -> Anthropic:
             "ANTHROPIC_API_KEY is not set. Copy .env.example to .env and add your key, "
             "or export ANTHROPIC_API_KEY in your shell before starting the server."
         )
-    return Anthropic(api_key=api_key)
+    return Anthropic(api_key=api_key, timeout=settings.provider_timeout_seconds)
+
+
+class ProviderUnavailable(RuntimeError):
+    """A sanitized, retryable provider failure."""
+
+
+_circuit_lock = threading.Lock()
+_circuit_failures = 0
+_circuit_opened_at = 0.0
+
+
+def _create_message(client: Anthropic, messages: List[Dict[str, Any]]) -> Any:
+    """Call the provider with jittered retries and a process-local circuit breaker."""
+    global _circuit_failures, _circuit_opened_at
+    with _circuit_lock:
+        if (_circuit_failures >= settings.circuit_failure_threshold and
+                time.monotonic() - _circuit_opened_at < settings.circuit_recovery_seconds):
+            metrics.inc("specter_provider_circuit_rejections_total")
+            raise ProviderUnavailable("The assistant is temporarily unavailable. Please try again shortly.")
+    for attempt in range(settings.provider_max_attempts):
+        try:
+            response = client.messages.create(model=MODEL, max_tokens=MAX_TOKENS,
+                system=SYSTEM_PROMPT, tools=TOOLS, messages=messages)
+            with _circuit_lock:
+                _circuit_failures = 0
+            return response
+        except Exception as exc:  # provider SDK exposes several transient subclasses
+            metrics.inc("specter_provider_failures_total", exception=type(exc).__name__)
+            log_event("provider_failure", attempt=attempt + 1, exception=type(exc).__name__)
+            if attempt + 1 < settings.provider_max_attempts:
+                time.sleep((2 ** attempt) * 0.1 + random.uniform(0, 0.1))
+    with _circuit_lock:
+        _circuit_failures += 1
+        _circuit_opened_at = time.monotonic()
+    raise ProviderUnavailable("The assistant is temporarily unavailable. Please try again shortly.")
 
 
 def run_agent_turn(
@@ -166,13 +207,7 @@ def run_agent_turn(
     # Tool-use loop: keep calling the model until it stops asking for tools.
     # Bounded to avoid a runaway loop if the model keeps calling tools.
     for _ in range(6):
-        response = client.messages.create(
-            model=MODEL,
-            max_tokens=MAX_TOKENS,
-            system=SYSTEM_PROMPT,
-            tools=TOOLS,
-            messages=messages,
-        )
+        response = _create_message(client, messages)
 
         messages.append({"role": "assistant", "content": response.content})
 
@@ -180,7 +215,7 @@ def run_agent_turn(
             final_text = "".join(
                 block.text for block in response.content if block.type == "text"
             ).strip()
-            return final_text, messages
+            return final_text or "I couldn't produce a safe response. Please try again.", messages
 
         # Execute every tool_use block the model asked for, in order.
         tool_results = []
