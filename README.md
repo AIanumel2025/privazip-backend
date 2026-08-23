@@ -1,2 +1,214 @@
-# privazip-backend
-AI-powered privacy assistant for the PRIVAZIP VPN. It uses Anthropic tool-calling to answer security questions and control real app settings, such as Cloak, kill-switch, Fortress Mode and more
+# PRIVAZIP Backend — Specter Companion
+
+> [!IMPORTANT]
+> **PRIVAZIP is actively being developed and is not yet production-ready.** This repository is a local demonstration of the Specter Companion experience. Deployment architecture, hosting instructions, availability, and release details will be published as the product matures.
+
+PRIVAZIP's backend powers **Specter Companion**, an AI-assisted privacy interface for the PRIVAZIP VPN concept. Instead of making users interpret a collection of switches and security counters on their own, Specter can explain the current protection state in plain language and—after an explicit request—use a constrained set of tools to change supported settings.
+
+The current prototype combines a FastAPI service, Anthropic's Messages API with tool use, an in-memory session model, and a small browser-based demonstration client.
+
+## What this backend is for
+
+The service connects a conversational assistant to a deliberately narrow representation of VPN protection state. Specter can:
+
+- inspect the simulated network, Cloak (VPN) state, kill switch, Fortress Mode, persona, and Specter Score;
+- enable or disable the kill switch and Fortress Mode;
+- switch among the `Everyday`, `Traveler`, `Journalist`, and `Founder` personas;
+- report a simulated regional “Threat Weather” summary;
+- report aggregate Ghost Log counters without returning browsing history; and
+- answer privacy questions through an AI model while keeping actions grounded in defined tools.
+
+The assistant is intentionally **not** given visited URLs, search terms, page contents, or typed data. In this demo, device-like state is simulated on the server so tool calls have something concrete to read and modify. A real client should keep sensitive protection state on-device and expose only the minimum capability needed for each approved action.
+
+### Architecture at a glance
+
+```text
+Browser demo
+   │  POST /api/session and POST /api/chat
+   ▼
+FastAPI application
+   ├── session/state adapter (currently an in-memory dictionary)
+   └── Specter agent loop
+          ├── Anthropic Messages API
+          └── constrained tools that read or mutate session state
+```
+
+| Area | Current implementation | Responsibility |
+| --- | --- | --- |
+| HTTP API | `app/main.py` | Session creation, chat validation, health response, CORS, and static-file hosting |
+| AI orchestration | `app/agent.py` | System prompt, tool schemas, bounded tool-use loop, and model configuration |
+| Prototype state | `app/state.py` | Default protection state and per-session conversation history |
+| Demo UI | `static/specter-companion.html` | Chat experience, suggested prompts, status display, and API calls |
+
+## Who benefits from VPNs with AI integration?
+
+AI does not make a VPN tunnel inherently more secure. Its value here is in making security controls easier to understand and operate. Potential beneficiaries include:
+
+- **Everyday users** who want clear answers such as “Am I protected on this network?” without learning networking terminology.
+- **Travelers and remote workers** who regularly move between hotel, airport, café, and coworking networks and need context-aware reminders.
+- **Journalists, researchers, and civil-society teams** who may need stronger defaults and concise explanations of their protection posture. This prototype is not a substitute for organizational security advice or a threat-model review.
+- **Founders and small teams** that lack dedicated security staff but still need understandable privacy controls.
+- **People with accessibility or usability needs** who benefit from a conversational alternative to navigating several settings screens.
+- **Support and education teams** that want consistent, plain-language explanations of privacy features.
+
+The integration should remain assistive rather than autonomous: actions need to be constrained, state must be verified before claims are made, and consequential changes should be visible and reversible.
+
+## Set up the prototype locally
+
+### Prerequisites
+
+- Python 3.10 or newer
+- An Anthropic API key with access to the configured model
+- A modern browser
+
+### 1. Clone and enter the project
+
+```bash
+git clone <repository-url>
+cd privazip-backend
+```
+
+### 2. Create an isolated environment and install dependencies
+
+```bash
+python -m venv .venv
+source .venv/bin/activate          # Windows PowerShell: .venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+### 3. Configure the model
+
+Create a `.env` file in the repository root (do not commit it):
+
+```dotenv
+ANTHROPIC_API_KEY=your_api_key_here
+# Optional override; otherwise app/agent.py uses its current default.
+# ANTHROPIC_MODEL=your_supported_model_id
+# Optional comma-separated origins if the frontend runs elsewhere.
+# CORS_ORIGINS=http://localhost:3000
+```
+
+### 4. Start the API and demo
+
+```bash
+uvicorn app.main:app --reload
+```
+
+Open <http://127.0.0.1:8000/>. The root redirect loads the included Specter Companion client.
+
+### 5. Verify the service
+
+```bash
+curl http://127.0.0.1:8000/api/health
+curl -X POST http://127.0.0.1:8000/api/session
+```
+
+The health endpoint can run without an API key, but chat requests require `ANTHROPIC_API_KEY` and may incur provider usage costs. A basic interaction can be sent after copying the `session_id` from the session response:
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"session_id":"PASTE_SESSION_ID","message":"Am I safe on this WiFi?"}'
+```
+
+## API reference
+
+### `GET /api/health`
+
+Returns server readiness and whether an API key is configured. It does not validate the key or contact Anthropic.
+
+### `POST /api/session`
+
+Creates a UUID session and returns its public simulated state. No request body is required.
+
+### `POST /api/chat`
+
+Accepts:
+
+```json
+{
+  "session_id": "session UUID returned by /api/session",
+  "message": "Turn on Fortress Mode"
+}
+```
+
+The response contains the model reply and updated public state. Raw model conversation history is excluded.
+
+## Supported agent tools
+
+| Tool | Reads or changes |
+| --- | --- |
+| `get_protection_status` | Reads current simulated protection state |
+| `toggle_fortress_mode` | Toggles Fortress Mode and adjusts the score within `0..100` |
+| `toggle_kill_switch` | Toggles the simulated kill switch |
+| `get_threat_weather` | Returns a simulated contextual risk summary |
+| `get_ghost_log` | Returns and increments aggregate demo counters |
+| `switch_persona` | Selects one of four allow-listed personas |
+
+The tool loop is capped at six model round trips to avoid an unbounded sequence of calls.
+
+## Edge cases and current limitations
+
+This prototype favors clarity over production completeness. Developers and evaluators should account for the following:
+
+| Scenario | Current behavior | Production direction |
+| --- | --- | --- |
+| Missing API key | `/api/chat` returns HTTP 500 with a configuration message | Validate configuration at startup and return sanitized operational errors |
+| Blank message | Rejected with HTTP 400 | Also enforce an explicit maximum length and request-size limit |
+| Unknown session ID | Silently creates default state for that supplied ID | Return 404/401 and bind cryptographically random sessions to authenticated users/devices |
+| Process restart | All sessions and histories disappear | Use an appropriate encrypted store or an on-device state boundary |
+| Multiple workers/instances | Each process has different in-memory sessions | Add a shared store only for data that truly must be server-side |
+| Concurrent messages | State/history updates can race | Add per-session serialization, idempotency, and optimistic concurrency controls |
+| Long conversations | History grows without pruning | Add token budgeting, summarization, retention limits, and deletion controls |
+| Provider outage, timeout, or rate limit | Most provider exceptions are currently unhandled | Add timeouts, mapped errors, bounded retries with jitter, and circuit breaking |
+| Invalid model output | Empty or partial text may reach the client | Add response validation and a safe fallback path |
+| Tool arguments | Some booleans are coerced and unknown tools return an error object | Validate arguments strictly against schemas and audit rejected calls |
+| Browser rendering | Model HTML is escaped, but user-message escaping is minimal | Centralize proven sanitization and adopt a restrictive Content Security Policy |
+| CORS | Defaults to `*` | Allow only known production origins and limit methods/headers |
+| Authentication and abuse | Not implemented | Add authentication, authorization, quotas, rate limiting, and abuse monitoring |
+| Threat Weather/Ghost Log | Values are simulated and should not be treated as security findings | Connect to reviewed signals and clearly label freshness, source, and uncertainty |
+| Privacy claims | The demo stores conversation history in server memory and calls a hosted model | Define consent, minimization, retention, redaction, provider policy, and on-device boundaries before release |
+
+Also consider prompt injection, model hallucination, tool authorization, accessibility, localization, telemetry consent, secrets management, dependency scanning, audit logging that excludes sensitive content, and incident response. AI guidance should never be the only control protecting a high-risk user.
+
+## Development notebook
+
+[`docs/privazip_development_process.ipynb`](docs/privazip_development_process.ipynb) is a detailed, valid Jupyter notebook that walks through the project's goals, architecture, agent/tool design, API flow, privacy boundary, local setup, verification strategy, edge cases, and production roadmap. Its code cells inspect or exercise local components without requiring a live Anthropic call unless explicitly noted.
+
+Launch it with:
+
+```bash
+python -m pip install notebook
+jupyter notebook docs/privazip_development_process.ipynb
+```
+
+Installing Jupyter is optional and is intentionally not included in the runtime requirements.
+
+## Production status and roadmap
+
+**The application is still in the production process.** The included server and UI are a functional development prototype, not a deployed VPN service and not a security guarantee. Details about deployment—including infrastructure, supported platforms, data residency, operational controls, availability targets, and release timing—will be revealed soon.
+
+Before a production release, the project needs at least:
+
+1. a documented threat model and independent security/privacy review;
+2. real authentication and device authorization;
+3. a deliberate on-device versus server-side data architecture;
+4. strict tool permissions, confirmation UX, and immutable security invariants;
+5. production storage/session semantics, if server-side state remains necessary;
+6. request limits, observability, redaction, failure recovery, and incident response;
+7. automated unit, integration, browser, load, and adversarial AI tests;
+8. locked dependencies, secret management, CI/CD, and supply-chain controls; and
+9. accurate user-facing disclosures, consent, retention, deletion, and support policies.
+
+## Responsible development
+
+- Never commit `.env` files or API keys.
+- Treat model responses as untrusted output and tool requests as untrusted input.
+- Preserve a human-understandable, reversible path for every setting change.
+- Do not infer that a user is safe solely from a score or an AI response.
+- Report security issues privately to the maintainers rather than including exploit details in a public issue.
+
+## License and contributions
+
+No license or contribution policy is currently included in this repository. Until maintainers publish them, do not assume permission to redistribute or reuse the code. Contribution and deployment guidance will be added as the project approaches release.
