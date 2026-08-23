@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.agent import ProviderUnavailable, run_agent_turn
 from app.observability import log_event, metrics, request_id
-from app.state import (authenticate, consume_limit, get_state, new_session,
+from app.state import (authenticate, consume_limit, database_ready, get_state, new_session,
                        record_telemetry, save_state, session_info)
 from app.state import session_lock
 
@@ -161,6 +161,9 @@ def _public_state(state: dict | None) -> dict:
 
 @app.get("/api/health")
 def health():
+    ready = database_ready()
+    if not ready:
+        raise HTTPException(status_code=503, detail="database unavailable")
     return {"ok": True, "api_key_configured": bool(os.environ.get("ANTHROPIC_API_KEY")), "storage": "ok"}
 
 

@@ -5,7 +5,7 @@
 
 PRIVAZIP's backend powers **Specter Companion**, an AI-assisted privacy interface for the PRIVAZIP VPN concept. Instead of making users interpret a collection of switches and security counters on their own, Specter can explain the current protection state in plain language and—after an explicit request—use a constrained set of tools to change supported settings.
 
-The service combines FastAPI, Anthropic's Messages API with tool use, durable SQLite-backed sessions, authenticated client telemetry, tier-aware quotas, and a small browser-based client.
+The service combines FastAPI, Anthropic's Messages API with tool use, durable PostgreSQL-backed sessions, authenticated client telemetry, tier-aware quotas, and a small browser-based client.
 
 ## What this backend is for
 
@@ -27,7 +27,7 @@ Browser demo
    │  POST /api/session and POST /api/chat
    ▼
 FastAPI application
-   ├── SQLite session, conversation, telemetry, and quota store
+   ├── PostgreSQL session, conversation, telemetry, and quota store
    └── Specter agent loop
           ├── Anthropic Messages API
           └── constrained tools that read or mutate session state
@@ -58,7 +58,7 @@ The integration should remain assistive rather than autonomous: actions need to 
 
 ### Prerequisites
 
-- Python 3.10 or newer
+- Docker Engine with Docker Compose (recommended), or Python 3.10+ and PostgreSQL 14+
 - An Anthropic API key with access to the configured model
 - A modern browser
 
@@ -69,7 +69,24 @@ git clone <repository-url>
 cd privazip-backend
 ```
 
-### 2. Create an isolated environment and install dependencies
+### 2. Run the portable Docker stack (recommended)
+
+Copy the example environment file and provide your model API key:
+
+```bash
+cp .env.example .env
+# Edit .env and set ANTHROPIC_API_KEY.
+docker compose up --build -d
+docker compose ps
+```
+
+Open <http://127.0.0.1:8000/>. Compose starts both the API and PostgreSQL, waits for the database health check, and stores database files in the named `postgres_data` volume. To move the application to another machine, copy the repository (and your uncommitted `.env`) and run the same `docker compose up --build -d` command. Never commit `.env`.
+
+Stop the services with `docker compose down`. This preserves database data; use `docker compose down -v` only when you intentionally want to delete it. View runtime output with `docker compose logs -f app`.
+
+### 3. Run directly on the host (optional)
+
+Start PostgreSQL and create a database/user, then create an isolated environment and install dependencies:
 
 ```bash
 python -m venv .venv
@@ -78,7 +95,7 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-### 3. Configure the model
+### 4. Configure the application
 
 Create a `.env` file in the repository root (do not commit it):
 
@@ -88,11 +105,11 @@ ANTHROPIC_API_KEY=your_api_key_here
 # ANTHROPIC_MODEL=your_supported_model_id
 # Optional comma-separated origins if the frontend runs elsewhere.
 # CORS_ORIGINS=http://localhost:3000
-# DATABASE_PATH=/var/lib/privazip/privazip.db
+DATABASE_URL=postgresql://privazip:privazip@localhost:5432/privazip
 # HISTORY_LIMIT=40
 ```
 
-### 4. Start the API and demo
+### 5. Start the API and demo
 
 ```bash
 uvicorn app.main:app --reload
@@ -100,7 +117,7 @@ uvicorn app.main:app --reload
 
 Open <http://127.0.0.1:8000/>. The root redirect loads the included Specter Companion client.
 
-### 5. Verify the service
+### 6. Verify the service
 
 ```bash
 curl http://127.0.0.1:8000/api/health
@@ -149,7 +166,7 @@ Returns Prometheus text counters for request outcomes, chat turns, telemetry eve
 
 ## Durability and failure behavior
 
-- SQLite WAL storage survives restarts and coordinates local workers. Set `DATABASE_PATH` to a persistent volume; a managed SQL store is still recommended for multi-host deployments.
+- PostgreSQL storage survives restarts and supports multiple application workers or hosts. Compose persists it in the `postgres_data` volume; production deployments should use unique credentials, backups, TLS, and preferably a managed PostgreSQL service.
 - Conversation memory is retained per authenticated session and pruned to the latest 40 API messages by default.
 - `free`, `plus`, and `max` policies define daily chat and per-minute telemetry limits. New public sessions are intentionally `free`; production subscription validation should assign paid tiers server-side.
 - Provider calls use a configurable timeout, bounded exponential retries with jitter, and a circuit breaker. Exhausted calls return a sanitized `503` with `Retry-After` rather than leaking SDK details.
@@ -157,7 +174,10 @@ Returns Prometheus text counters for request outcomes, chat turns, telemetry eve
 
 ## Tests
 
+Point the integration suite at a dedicated, disposable PostgreSQL database. The suite truncates its PRIVAZIP tables before running, so never use a production database:
+
 ```bash
+export TEST_DATABASE_URL=postgresql://privazip:privazip@localhost:5432/privazip_test
 python -m pytest -q
 ```
 
@@ -185,8 +205,8 @@ This prototype favors clarity over production completeness. Developers and evalu
 | Missing API key | `/api/chat` returns HTTP 500 with a configuration message | Validate configuration at startup and return sanitized operational errors |
 | Blank message | Rejected with HTTP 400 | Also enforce an explicit maximum length and request-size limit |
 | Unknown session ID | Rejected unless a matching bearer credential exists | Bind sessions to the product's account/device authorization layer |
-| Process restart | SQLite restores sessions, bounded memory, telemetry, and quota buckets | Put `DATABASE_PATH` on an encrypted persistent volume and define retention/deletion jobs |
-| Multiple workers/instances | SQLite WAL coordinates workers on one host | Use a managed shared database for multiple hosts |
+| Process restart | PostgreSQL restores sessions, bounded memory, telemetry, and quota buckets | Back up the database and define retention/deletion jobs |
+| Multiple workers/instances | PostgreSQL coordinates database writes; in-process session locks remain host-local | Add distributed per-session serialization or optimistic concurrency controls |
 | Concurrent messages | State/history updates can race | Add per-session serialization, idempotency, and optimistic concurrency controls |
 | Long conversations | History grows without pruning | Add token budgeting, summarization, retention limits, and deletion controls |
 | Provider outage, timeout, or rate limit | Bounded retries, timeout, circuit breaker, sanitized `503`, and `Retry-After` | Tune thresholds against service-level objectives |
