@@ -1,0 +1,74 @@
+CASE STUDY: BUILDING THE SPECTER COMPANION BACKEND
+
+Project: PRIVAZIP, a privacy-focused VPN concept
+Work completed: Specter Companion, an AI-assisted interface for understanding and changing supported protection settings
+
+
+THE BRIEF
+
+VPN controls and status indicators can be difficult to interpret. Specter Companion was designed to let users ask straightforward questions about their protection and request supported setting changes in natural language.
+
+The aim was not to make the AI part of the VPN tunnel or to claim that AI makes the tunnel more secure. Its role is narrower: explain the protection information available to the service and provide a simpler interface to a limited set of controls.
+
+
+WHAT WE BUILT
+
+We developed a working backend prototype and browser demo. The backend uses FastAPI and Anthropic's Messages API. Instead of allowing the model to invent live security details, it can use six defined tools to:
+
+- read the latest submitted protection status;
+- turn Fortress Mode on or off;
+- turn the kill switch on or off;
+- read submitted Threat Weather signals;
+- report aggregate Ghost Log counters; and
+- switch between the Everyday, Traveler, Journalist, and Founder personas.
+
+Tool calls operate on the current session record. Threat Weather and Ghost Log results come from telemetry submitted by an opted-in VPN client; before a measurement is received, the backend reports unknown or zero values rather than fabricating activity. The service does not accept browsing history, visited URLs, search terms, page contents, or typed data as telemetry.
+
+
+HOW THE BACKEND NOW WORKS
+
+The latest development work moved session data from a local SQLite database to PostgreSQL. Sessions, bounded conversation history, telemetry, protection state, and usage counters can now survive application restarts and be shared by multiple application instances.
+
+We also added a Docker-based local deployment. Docker Compose starts both the API and PostgreSQL, waits for the database to become healthy, and stores database data in a persistent volume. This makes the prototype easier to run consistently on another development machine.
+
+Each session receives a random access token, stored by the backend as a hash. Chat and telemetry requests must present that token. Telemetry must also be explicitly enabled when the session is created.
+
+Usage controls are enforced by the server. The current prototype defines daily chat allowances and per-minute telemetry limits for free, plus, and max tiers. New public sessions use the free tier; connecting paid tiers to a real subscription system remains future work.
+
+The model integration is protected by timeouts, limited retries, a circuit breaker, and a maximum of six model round trips per user turn. If the provider remains unavailable, the API returns a short, sanitized error instead of exposing internal SDK details.
+
+For operations, the backend provides database-aware health checks, privacy-safe structured logs, request IDs, and Prometheus-format counters. Logs and metrics omit prompts, model replies, access tokens, and telemetry payloads.
+
+
+WHY THIS IS USEFUL
+
+Specter Companion gives users a conversational way to understand the state reported by their VPN client and to operate a small set of supported controls. This may be particularly useful for people who find advanced settings difficult to navigate, users moving between unfamiliar networks, and higher-risk users who need quick access to stronger settings.
+
+The assistant remains an interface to protection controls, not proof that a connection is safe. Its answers are only as current and reliable as the client telemetry it receives, and important changes should remain visible, reversible, and subject to clear user confirmation.
+
+
+CURRENT OUTCOME
+
+The repository now contains a functional development prototype with:
+
+- a browser-based chat demonstration;
+- an authenticated FastAPI service;
+- a bounded Anthropic tool-use loop;
+- six constrained protection tools;
+- consent-gated client telemetry;
+- PostgreSQL-backed sessions, conversation history, telemetry, and quotas;
+- Docker and Docker Compose configuration for repeatable local deployment;
+- health checks, privacy-safe observability, and provider failure handling; and
+- automated tests for authentication, telemetry validation, persistence, quotas, metrics, and strict tool arguments.
+
+
+IMPORTANT LIMITATIONS
+
+This is not yet a production VPN service or a production-ready App Store feature. It has not been integrated into Base44, and the repository does not currently implement a separate user consent flow for sending chat messages to Anthropic. The existing consent flag covers VPN-client telemetry only.
+
+Before public release, the project still needs production account and device authorization, subscription validation, distributed concurrency controls, stronger browser security, retention and deletion policies, secrets and deployment hardening, broader automated and adversarial testing, and independent security and privacy review.
+
+
+IN SHORT
+
+We turned the initial Specter Companion concept into a durable, testable backend prototype. It can use narrowly defined tools to explain submitted protection data and change supported session settings, while authentication, telemetry consent, quotas, failure controls, and privacy-safe observability provide a stronger foundation for the next stage of development.
