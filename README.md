@@ -5,20 +5,20 @@
 
 PRIVAZIP's backend powers **Specter Companion**, an AI-assisted privacy interface for the PRIVAZIP VPN concept. Instead of making users interpret a collection of switches and security counters on their own, Specter can explain the current protection state in plain language and—after an explicit request—use a constrained set of tools to change supported settings.
 
-The current prototype combines a FastAPI service, Anthropic's Messages API with tool use, an in-memory session model, and a small browser-based demonstration client.
+The service combines FastAPI, Anthropic's Messages API with tool use, durable SQLite-backed sessions, authenticated client telemetry, tier-aware quotas, and a small browser-based client.
 
 ## What this backend is for
 
 The service connects a conversational assistant to a deliberately narrow representation of VPN protection state. Specter can:
 
-- inspect the simulated network, Cloak (VPN) state, kill switch, Fortress Mode, persona, and Specter Score;
+- inspect the latest consented VPN-client measurement of network, Cloak state, kill switch, Fortress Mode, persona, and Specter Score;
 - enable or disable the kill switch and Fortress Mode;
 - switch among the `Everyday`, `Traveler`, `Journalist`, and `Founder` personas;
-- report a simulated regional “Threat Weather” summary;
+- report submitted regional “Threat Weather” signals while clearly returning `unknown` when no signal exists;
 - report aggregate Ghost Log counters without returning browsing history; and
 - answer privacy questions through an AI model while keeping actions grounded in defined tools.
 
-The assistant is intentionally **not** given visited URLs, search terms, page contents, or typed data. In this demo, device-like state is simulated on the server so tool calls have something concrete to read and modify. A real client should keep sensitive protection state on-device and expose only the minimum capability needed for each approved action.
+The assistant is intentionally **not** given visited URLs, search terms, page contents, or typed data. An opted-in VPN client submits only the minimum protection measurements needed by the tools; setting actions update the session representation that the embedding client is responsible for applying to its device controls.
 
 ### Architecture at a glance
 
@@ -27,7 +27,7 @@ Browser demo
    │  POST /api/session and POST /api/chat
    ▼
 FastAPI application
-   ├── session/state adapter (currently an in-memory dictionary)
+   ├── SQLite session, conversation, telemetry, and quota store
    └── Specter agent loop
           ├── Anthropic Messages API
           └── constrained tools that read or mutate session state
@@ -37,7 +37,8 @@ FastAPI application
 | --- | --- | --- |
 | HTTP API | `app/main.py` | Session creation, chat validation, health response, CORS, and static-file hosting |
 | AI orchestration | `app/agent.py` | System prompt, tool schemas, bounded tool-use loop, and model configuration |
-| Prototype state | `app/state.py` | Default protection state and per-session conversation history |
+| Durable state | `app/state.py` | Persistent protection state, bounded conversation memory, telemetry, consent, and quotas |
+| Operations | `app/observability.py` | Privacy-safe JSON event logs and Prometheus-format counters |
 | Demo UI | `static/specter-companion.html` | Chat experience, suggested prompts, status display, and API calls |
 
 ## Who benefits from VPNs with AI integration?
@@ -87,6 +88,8 @@ ANTHROPIC_API_KEY=your_api_key_here
 # ANTHROPIC_MODEL=your_supported_model_id
 # Optional comma-separated origins if the frontend runs elsewhere.
 # CORS_ORIGINS=http://localhost:3000
+# DATABASE_PATH=/var/lib/privazip/privazip.db
+# HISTORY_LIMIT=40
 ```
 
 ### 4. Start the API and demo
@@ -101,7 +104,8 @@ Open <http://127.0.0.1:8000/>. The root redirect loads the included Specter Comp
 
 ```bash
 curl http://127.0.0.1:8000/api/health
-curl -X POST http://127.0.0.1:8000/api/session
+curl -X POST http://127.0.0.1:8000/api/session -H 'Content-Type: application/json' \
+  -d '{"telemetry_consent":true}'
 ```
 
 The health endpoint can run without an API key, but chat requests require `ANTHROPIC_API_KEY` and may incur provider usage costs. A basic interaction can be sent after copying the `session_id` from the session response:
@@ -120,7 +124,7 @@ Returns server readiness and whether an API key is configured. It does not valid
 
 ### `POST /api/session`
 
-Creates a UUID session and returns its public simulated state. No request body is required.
+Creates a random session credential and returns its initial public state. The optional body is `{"telemetry_consent": true}`; consent defaults to false.
 
 ### `POST /api/chat`
 
@@ -133,17 +137,41 @@ Accepts:
 }
 ```
 
-The response contains the model reply and updated public state. Raw model conversation history is excluded.
+Send the returned access token as `Authorization: Bearer <token>` on chat and telemetry requests. The chat response contains the model reply, updated public state, and remaining tier allowance. Raw conversation memory is excluded and is bounded by `HISTORY_LIMIT`.
+
+### `POST /api/telemetry`
+
+An authenticated, explicitly consented VPN client can report its measured protection state, including observation time, network label, tunnel/control status, score, and aggregate blocked-event counters. The endpoint validates ranges and freshness, persists the sample, and updates the state used by agent tools. It never accepts URLs or browsing content. Sessions created without `telemetry_consent: true` receive `403`.
+
+### `GET /metrics`
+
+Returns Prometheus text counters for request outcomes, chat turns, telemetry events, provider failures, circuit rejections, and quota rejections. Structured application logs contain request metadata and exception classes, never prompts, responses, access tokens, or telemetry payloads.
+
+## Durability and failure behavior
+
+- SQLite WAL storage survives restarts and coordinates local workers. Set `DATABASE_PATH` to a persistent volume; a managed SQL store is still recommended for multi-host deployments.
+- Conversation memory is retained per authenticated session and pruned to the latest 40 API messages by default.
+- `free`, `plus`, and `max` policies define daily chat and per-minute telemetry limits. New public sessions are intentionally `free`; production subscription validation should assign paid tiers server-side.
+- Provider calls use a configurable timeout, bounded exponential retries with jitter, and a circuit breaker. Exhausted calls return a sanitized `503` with `Retry-After` rather than leaking SDK details.
+- Every response has an `X-Request-ID`, and metrics/logs make failures and saturation diagnosable without collecting chat content.
+
+## Tests
+
+```bash
+python -m pytest -q
+```
+
+The suite covers authenticated access, consent and telemetry validation, persistent conversation memory, honest Ghost Log counters, strict tool arguments, and metrics exposure.
 
 ## Supported agent tools
 
 | Tool | Reads or changes |
 | --- | --- |
-| `get_protection_status` | Reads current simulated protection state |
+| `get_protection_status` | Reads the latest measured protection state |
 | `toggle_fortress_mode` | Toggles Fortress Mode and adjusts the score within `0..100` |
-| `toggle_kill_switch` | Toggles the simulated kill switch |
-| `get_threat_weather` | Returns a simulated contextual risk summary |
-| `get_ghost_log` | Returns and increments aggregate demo counters |
+| `toggle_kill_switch` | Toggles the session's kill switch control |
+| `get_threat_weather` | Returns measured contextual risk signals or `unknown` |
+| `get_ghost_log` | Returns aggregate VPN-client counters without fabricating growth |
 | `switch_persona` | Selects one of four allow-listed personas |
 
 The tool loop is capped at six model round trips to avoid an unbounded sequence of calls.
@@ -156,18 +184,18 @@ This prototype favors clarity over production completeness. Developers and evalu
 | --- | --- | --- |
 | Missing API key | `/api/chat` returns HTTP 500 with a configuration message | Validate configuration at startup and return sanitized operational errors |
 | Blank message | Rejected with HTTP 400 | Also enforce an explicit maximum length and request-size limit |
-| Unknown session ID | Silently creates default state for that supplied ID | Return 404/401 and bind cryptographically random sessions to authenticated users/devices |
-| Process restart | All sessions and histories disappear | Use an appropriate encrypted store or an on-device state boundary |
-| Multiple workers/instances | Each process has different in-memory sessions | Add a shared store only for data that truly must be server-side |
+| Unknown session ID | Rejected unless a matching bearer credential exists | Bind sessions to the product's account/device authorization layer |
+| Process restart | SQLite restores sessions, bounded memory, telemetry, and quota buckets | Put `DATABASE_PATH` on an encrypted persistent volume and define retention/deletion jobs |
+| Multiple workers/instances | SQLite WAL coordinates workers on one host | Use a managed shared database for multiple hosts |
 | Concurrent messages | State/history updates can race | Add per-session serialization, idempotency, and optimistic concurrency controls |
 | Long conversations | History grows without pruning | Add token budgeting, summarization, retention limits, and deletion controls |
-| Provider outage, timeout, or rate limit | Most provider exceptions are currently unhandled | Add timeouts, mapped errors, bounded retries with jitter, and circuit breaking |
+| Provider outage, timeout, or rate limit | Bounded retries, timeout, circuit breaker, sanitized `503`, and `Retry-After` | Tune thresholds against service-level objectives |
 | Invalid model output | Empty or partial text may reach the client | Add response validation and a safe fallback path |
 | Tool arguments | Some booleans are coerced and unknown tools return an error object | Validate arguments strictly against schemas and audit rejected calls |
 | Browser rendering | Model HTML is escaped, but user-message escaping is minimal | Centralize proven sanitization and adopt a restrictive Content Security Policy |
 | CORS | Defaults to `*` | Allow only known production origins and limit methods/headers |
 | Authentication and abuse | Not implemented | Add authentication, authorization, quotas, rate limiting, and abuse monitoring |
-| Threat Weather/Ghost Log | Values are simulated and should not be treated as security findings | Connect to reviewed signals and clearly label freshness, source, and uncertainty |
+| Threat Weather/Ghost Log | Uses consented client counters/signals and returns unknown/zero before the first sample | Review client signal provenance and surface freshness in every relevant UI |
 | Privacy claims | The demo stores conversation history in server memory and calls a hosted model | Define consent, minimization, retention, redaction, provider policy, and on-device boundaries before release |
 
 Also consider prompt injection, model hallucination, tool authorization, accessibility, localization, telemetry consent, secrets management, dependency scanning, audit logging that excludes sensitive content, and incident response. AI guidance should never be the only control protecting a high-risk user.
