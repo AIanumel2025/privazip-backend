@@ -23,7 +23,7 @@ from anthropic import Anthropic
 from app.config import settings
 from app.observability import log_event, metrics
 
-MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-5-20250929")
+MODEL = os.environ.get("ANTHROPIC_MODEL") or "claude-sonnet-4-5-20250929"
 MAX_TOKENS = 1024
 
 SYSTEM_PROMPT = """You are Specter, the on-device privacy companion inside the PRIVAZIP app.

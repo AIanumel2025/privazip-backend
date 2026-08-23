@@ -1,4 +1,5 @@
 from dataclasses import replace
+import os
 import pytest
 from fastapi.testclient import TestClient
 
@@ -6,9 +7,15 @@ import app.state as state
 
 
 @pytest.fixture
-def client(tmp_path, monkeypatch):
-    configured = replace(state.settings, database_path=str(tmp_path / "test.db"), provider_max_attempts=1)
+def client(monkeypatch):
+    database_url = os.getenv("TEST_DATABASE_URL")
+    if not database_url:
+        pytest.skip("TEST_DATABASE_URL is required for PostgreSQL integration tests")
+    configured = replace(state.settings, database_url=database_url, provider_max_attempts=1)
     monkeypatch.setattr(state, "settings", configured)
+    state.initialize()
+    with state._db() as conn:
+        conn.execute("TRUNCATE telemetry, usage, sessions RESTART IDENTITY CASCADE")
     import app.agent as agent
     monkeypatch.setattr(agent, "settings", configured)
     from app.main import app
